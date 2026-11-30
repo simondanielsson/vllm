@@ -160,8 +160,9 @@ class AttentionConfig:
     `ROCM_AITER_MLA_SPARSE` with an `fp8_ds_mla` KV cache or
     `VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA=1` (both gfx950 only), and only
     with fewer than 16 local heads (e.g. HY4 at TP8). DeepSeek-V4.1 on
-    ROCm shards only its indexer prefill this way and all-gathers the top-k
-    back, with its attention sharded by head."""
+    ROCm shards its attention the same way (with SWA bounded replay, before
+    the last KV source); elsewhere it shards only its indexer prefill and
+    all-gathers the top-k back, with its attention sharded by head."""
 
     sparse_mla_shard_q_min_tokens: int = Field(default=1024, ge=1)
     """Minimum number of tokens after a step's decodes (requests of at most

@@ -1435,19 +1435,21 @@ class DeepseekV4IndexerCache(torch.nn.Module, AttentionLayerBase):
 def _short_context_topk_rows(
     positions: torch.Tensor,
     indexer_metadata: Any,
+    batch_order: bool = False,
 ) -> tuple[torch.Tensor, int]:
     """Positions the short-context top-k fill reads, and how many rows.
 
     ShardQ keeps the step's decodes in place and packs this rank's tokens
     after them, so the fill must use those compact rows' positions instead of
-    the batch's first rows.
+    the batch's first rows, unless the indexer gathers its top-k back into
+    batch order (`batch_order`, ROCm's head-sharded attention).
     """
     gather = (
         indexer_metadata.prefill.shardq_gather_indices
         if indexer_metadata.prefill is not None
         else None
     )
-    if gather is None:
+    if gather is None or batch_order:
         return (
             positions,
             indexer_metadata.num_decode_tokens + indexer_metadata.num_prefill_tokens,
@@ -1720,7 +1722,9 @@ class DeepseekV4Indexer(nn.Module):
                     self._produce_k(cache_latent, cache_positions, rotary_emb)
                 assert self.topk_indices_buffer is not None
                 short_positions, num_tokens = _short_context_topk_rows(
-                    positions, indexer_metadata
+                    positions,
+                    indexer_metadata,
+                    getattr(self.k_cache, "gather_shardq_topk", False),
                 )
                 if num_tokens > 0:
                     fill_short_context_topk_indices[(num_tokens,)](

@@ -93,6 +93,7 @@ from vllm.platforms.rocm import on_gfx942
 from vllm.sequence import IntermediateTensors
 from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
+from vllm.v1.attention.ops.shardq import allocate_shardq_buffers
 from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 
 from ..common.engram import (
@@ -223,6 +224,45 @@ def _validate_pcp_config(vllm_config: VllmConfig) -> None:
             "DeepSeek-V4.1 PCP on ROCm currently requires PP=DP=DCP=1, with no "
             "microbatching, speculative decoding, KV transfer, prefix caching, "
             "MegaMoE, or monokernel."
+        )
+
+
+def _finalize_shardq(
+    vllm_config: VllmConfig, attns: list[DeepseekV41ROCMAiterMLAAttention]
+) -> None:
+    """Enable ShardQ attention on the main-batch layers that can take it.
+
+    A K cache's indexer writes one top-k layout that every layer of its domain
+    reads, so a domain takes ShardQ only when all of its layers can; the others
+    keep the head-sharded attention and the indexer's top-k gather.
+    """
+    enabled = {id(attn): attn.shardq_capable for attn in attns}
+    domains: dict[str, list[DeepseekV41ROCMAiterMLAAttention]] = {}
+    for attn in attns:
+        for key in attn.shardq_domain():
+            domains.setdefault(key, []).append(attn)
+    changed = True
+    while changed:
+        changed = False
+        for users in domains.values():
+            if any(enabled[id(u)] for u in users) and not all(
+                enabled[id(u)] for u in users
+            ):
+                for user in users:
+                    enabled[id(user)] = False
+                changed = True
+    for attn in attns:
+        attn.set_shardq_enabled(enabled[id(attn)])
+    first = next((attn for attn in attns if attn.use_shardq), None)
+    if first is not None:
+        dtype = vllm_config.model_config.dtype
+        allocate_shardq_buffers(
+            vllm_config,
+            first.n_local_heads,
+            first.head_dim,
+            first.head_dim,
+            dtype,
+            dtype,
         )
 
 
@@ -772,6 +812,19 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 cut + 1,
                 self.end_layer - 1,
                 config.sliding_window,
+            )
+        if self.decoder_replay_layers is not None:
+            # As on NVIDIA, ShardQ attention is validated on the replay split
+            # only; without it the indexer alone stays token-sharded.
+            _finalize_shardq(
+                vllm_config,
+                [
+                    layer.attn
+                    for layer in islice(
+                        self.layers, self.start_layer, self.decoder_replay_start
+                    )
+                    if isinstance(layer.attn, DeepseekV41ROCMAiterMLAAttention)
+                ],
             )
 
         # The n-gram hash needs a slot-keyed rolling store of compressed ids

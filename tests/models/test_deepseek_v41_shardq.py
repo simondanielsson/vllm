@@ -11,6 +11,7 @@ import torch
 
 from tests.v1.attention.utils import BatchSpec, create_common_attn_metadata
 from vllm.models.deepseek_v41 import shardq as dsv41_shardq
+from vllm.platforms import current_platform
 from vllm.v1.attention.ops import shardq
 
 WORLD = 4
@@ -402,3 +403,171 @@ def test_short_context_fill_follows_shardq_rows():
     rows, num_tokens = _short_context_topk_rows(positions, metadata)
     assert num_tokens == 4
     torch.testing.assert_close(rows, torch.tensor([10, 11, 15, 16]))
+
+    # ROCm's head-sharded attention gathers the top-k back into batch order.
+    rows, num_tokens = _short_context_topk_rows(positions, metadata, batch_order=True)
+    assert num_tokens == 10
+    torch.testing.assert_close(rows, positions)
+
+
+rocm_only = pytest.mark.skipif(
+    not current_platform.is_rocm(), reason="ROCm DeepSeek-V4.1 attention"
+)
+
+
+def _fake_topk_source(topk_buffer: torch.Tensor, compress_ratio: int):
+    layer = SimpleNamespace(
+        topk_indices_buffer=topk_buffer,
+        _index_source_prefix="source",
+        compressed_cache_prefix="compressed",
+        _prefill_topk_ragged_cache={},
+        compress_ratio=compress_ratio,
+        max_model_len=1 << 16,
+    )
+    layer._static_forward_context = {"source": layer}
+    return layer
+
+
+def _ragged_rows(indices: torch.Tensor, indptr: torch.Tensor) -> list[list[int]]:
+    bounds = indptr.tolist()
+    flat = indices.tolist()
+    return [flat[lo:hi] for lo, hi in zip(bounds[:-1], bounds[1:])]
+
+
+@rocm_only
+def test_rocm_sharded_prefill_reads_the_same_topk_slots(tp_rank, any_step_size):
+    """Each rank's token-sharded prefill must map its compact top-k rows to the
+    compressed-cache slots the replicated prefill maps those tokens to."""
+    from vllm.models.deepseek_v41.amd.rocm import DeepseekV41ROCMAiterMLAAttention
+
+    ratio, width, block_size = 2, 64, 64
+    cm = _metadata([1, 4096], [1, 4096])
+    num_decode_tokens = 1
+    torch.manual_seed(0)
+    topk = torch.randint(0, 2048, (cm.num_actual_tokens, width), dtype=torch.int32)
+    kv = torch.empty(4096, block_size // ratio, device="cuda")
+
+    def slots(cm, topk_rows, num_decodes, topk_start):
+        swa = SimpleNamespace(
+            token_to_req_indices=torch.repeat_interleave(
+                torch.arange(cm.num_reqs, dtype=torch.int32),
+                cm.query_start_loc_cpu.diff().long(),
+            ).cuda(),
+            query_start_loc=cm.query_start_loc.cuda(),
+            seq_lens=cm.seq_lens.cuda(),
+            is_valid_token=torch.ones(cm.num_actual_tokens, dtype=torch.bool).cuda(),
+            num_decode_tokens=num_decodes,
+            num_prefill_tokens=cm.num_actual_tokens - num_decodes,
+            topk_start=topk_start,
+        )
+        attn = SimpleNamespace(
+            block_table=cm.block_table_tensor.cuda(), block_size=block_size
+        )
+        layer = _fake_topk_source(topk_rows.cuda(), ratio)
+        built = DeepseekV41ROCMAiterMLAAttention._prefill_topk_ragged(
+            layer, swa, attn, kv
+        )
+        return _ragged_rows(*built)
+
+    replicated = slots(cm, topk, num_decode_tokens, -1)
+    for rank in range(WORLD):
+        plan = _plan_on_rank(cm, _config(), tp_rank, rank)
+        assert plan is not None
+        local = plan.split.local_token_ids
+        # The indexer's compact layout: decodes in place, then this rank's rows.
+        compact = torch.cat(
+            (
+                topk[:num_decode_tokens],
+                topk[torch.from_numpy(local + num_decode_tokens)],
+            )
+        )
+        sharded = slots(plan.sharded_cm, compact, 0, num_decode_tokens)
+        assert sharded == [replicated[i] for i in local]
+
+
+@rocm_only
+def test_rocm_shardq_query_reads_every_rank_sinks(monkeypatch):
+    """ROCm does not pad heads, so slicing the local sinks to an all-head
+    query would silently drop the other ranks' sinks."""
+    from vllm.models.deepseek_v41.amd.rocm import DeepseekV41ROCMAiterMLAAttention
+
+    heads, rank = 2, 1
+    sinks = [torch.arange(heads, dtype=torch.float32) + 10 * r for r in range(WORLD)]
+
+    def all_gather(local, dim):
+        return torch.cat([local if r == rank else sinks[r] for r in range(WORLD)])
+
+    monkeypatch.setattr(
+        shardq,
+        "get_tp_group",
+        lambda: SimpleNamespace(device=CPU, all_gather=all_gather),
+    )
+    layer = SimpleNamespace(
+        use_shardq=True,
+        n_local_heads=heads,
+        attn_sink=sinks[rank].clone(),
+        _shardq_sinks=None,
+    )
+    DeepseekV41ROCMAiterMLAAttention.process_weights_after_loading(layer)
+    sink_for = DeepseekV41ROCMAiterMLAAttention._attn_sink
+    all_heads = torch.empty(3, WORLD * heads, 8)
+    torch.testing.assert_close(sink_for(layer, all_heads), torch.cat(sinks))
+    torch.testing.assert_close(sink_for(layer, torch.empty(3, heads, 8)), sinks[rank])
+
+    # A reload refills the gathered sinks in place for captured graphs.
+    gathered = layer._shardq_sinks
+    layer.attn_sink.add_(1)
+    sinks[rank] = layer.attn_sink.clone()
+    DeepseekV41ROCMAiterMLAAttention.process_weights_after_loading(layer)
+    assert layer._shardq_sinks is gathered
+    torch.testing.assert_close(sink_for(layer, all_heads), torch.cat(sinks))
+
+
+@rocm_only
+@pytest.mark.parametrize("consumer_capable", [True, False])
+def test_rocm_topk_domain_shards_together(monkeypatch, consumer_capable):
+    """An index source's top-k has one layout for every layer reading it: it
+    stays compact only when all of them shard, else the indexer gathers it
+    back and they all stay head-sharded. A sliding-window-only layer reads no
+    top-k and decides alone."""
+    from vllm.models.deepseek_v41.amd import model as amd_model
+    from vllm.models.deepseek_v41.amd.rocm import DeepseekV41ROCMAiterMLAAttention
+
+    class FakeAttn(SimpleNamespace):
+        set_shardq_enabled = DeepseekV41ROCMAiterMLAAttention.set_shardq_enabled
+        shardq_domain = DeepseekV41ROCMAiterMLAAttention.shardq_domain
+
+    context: dict[str, FakeAttn] = {}
+
+    def attn(capable, indexer=None, compressed=True):
+        return FakeAttn(
+            shardq_capable=capable,
+            use_shardq=False,
+            _indexer_shardq=True,
+            indexer=indexer,
+            swa_cache_layer=SimpleNamespace(use_shardq=False),
+            compressed_cache_prefix="source" if compressed else None,
+            _index_source_prefix="source" if compressed else None,
+            _static_forward_context=context,
+            n_local_heads=8,
+            head_dim=512,
+        )
+
+    k_cache = SimpleNamespace(prefix="k", use_shardq=True, gather_shardq_topk=True)
+    source = attn(True, indexer=SimpleNamespace(k_cache=k_cache))
+    context["source"] = source
+    consumer = attn(consumer_capable)
+    swa_only = attn(True, compressed=False)
+    allocations = []
+    monkeypatch.setattr(
+        amd_model, "allocate_shardq_buffers", lambda *args: allocations.append(args)
+    )
+    config = SimpleNamespace(model_config=SimpleNamespace(dtype=torch.bfloat16))
+    amd_model._finalize_shardq(config, [source, consumer, swa_only])
+
+    assert source.use_shardq == consumer.use_shardq == consumer_capable
+    assert source.swa_cache_layer.use_shardq == consumer_capable
+    assert k_cache.use_shardq
+    assert k_cache.gather_shardq_topk == (not consumer_capable)
+    assert swa_only.use_shardq and swa_only.swa_cache_layer.use_shardq
+    assert len(allocations) == 1

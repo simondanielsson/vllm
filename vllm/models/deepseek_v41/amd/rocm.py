@@ -40,6 +40,7 @@ from vllm.models.deepseek_v41.common.ops import (
     combine_topk_swa_indices,
     dequantize_and_gather_k_cache,
 )
+from vllm.models.deepseek_v41.shardq import DSV41ShardQExchange
 from vllm.models.deepseek_v41.sparse_mla import (
     DeepseekV4FlashMLAMetadata,
     DeepseekV4SparseMLABackend,
@@ -54,6 +55,9 @@ from vllm.v1.attention.backend import (
     AttentionCGSupport,
     CommonAttentionMetadata,
     MultipleOf,
+)
+from vllm.v1.attention.backends.mla.rocm_aiter_mla_sparse import (
+    AITER_SPARSE_MLA_HEAD_TILE,
 )
 from vllm.v1.attention.backends.mla.rocm_paged_mxfp4_indexer import (
     RocmMxfp4IndexerMetadata,
@@ -75,6 +79,13 @@ from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
 from vllm.v1.attention.ops.rocm_paged_mxfp4_indexer import (
     rocm_mxfp4_indexer_k_store,
     rocm_mxfp4_indexer_q_quant,
+)
+from vllm.v1.attention.ops.shardq import (
+    ShardQMetadata,
+    copy_shardq_out,
+    gather_full_sinks_,
+    shard_q,
+    unshard_out,
 )
 from vllm.v1.kv_cache_interface import KVCacheSpec
 from vllm.v1.worker.workspace import current_workspace_manager
@@ -449,6 +460,14 @@ def _copy_ragged_to_graph_buffers(
     return ragged_out, indptr_out
 
 
+def _topk_start(swa_metadata: DeepseekSparseSWAMetadata) -> int:
+    """The first prefill row of the top-k buffer. ShardQ's compact layout
+    keeps the step's decodes, which its sharded metadata does not count."""
+    if swa_metadata.topk_start < 0:
+        return swa_metadata.num_decode_tokens
+    return swa_metadata.topk_start
+
+
 # (ragged_indices, ragged_indptr, lens) as consumed by rocm_sparse_attn_decode.
 _TopkRagged = tuple[torch.Tensor, torch.Tensor, torch.Tensor]
 
@@ -546,20 +565,15 @@ class DeepseekV41ROCMAiterSparseSWAMetadataBuilder(DeepseekV41SparseSWAMetadataB
             replay_start=replay_start,
         )
 
-        prefill_ragged_indices = None
-        prefill_ragged_indptr = None
-        if (
-            self._use_aiter_sparse_mla
-            and base.num_prefill_tokens > 0
-            and base.prefill_swa_indices is not None
-            and base.prefill_swa_lens is not None
-        ):
-            # Paged-coordinate rows, so every layer's prefill shares one build.
-            prefill_ragged_indices, prefill_ragged_indptr = (
-                build_ragged_indices_from_dense(
-                    base.prefill_swa_indices.reshape(base.num_prefill_tokens, -1),
-                    base.prefill_swa_lens,
-                )
+        prefill_ragged_indices, prefill_ragged_indptr = self._prefill_swa_ragged(base)
+        if base.shardq is not None:
+            shardq = cast(DSV41ShardQExchange, base.shardq)
+            sharded = cast(DeepseekSparseSWAMetadata, shardq.attn_metadata)
+            sharded_indices, sharded_indptr = self._prefill_swa_ragged(sharded)
+            shardq.attn_metadata = DeepseekV41ROCMAiterSparseSWAMetadata(
+                **vars(sharded),
+                prefill_swa_ragged_indices=sharded_indices,
+                prefill_swa_ragged_indptr=sharded_indptr,
             )
 
         ragged_indices = None
@@ -590,6 +604,22 @@ class DeepseekV41ROCMAiterSparseSWAMetadataBuilder(DeepseekV41SparseSWAMetadataB
             decode_swa_ragged_indptr=ragged_indptr,
             prefill_swa_ragged_indices=prefill_ragged_indices,
             prefill_swa_ragged_indptr=prefill_ragged_indptr,
+        )
+
+    def _prefill_swa_ragged(
+        self, metadata: DeepseekSparseSWAMetadata
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        if (
+            not self._use_aiter_sparse_mla
+            or metadata.num_prefill_tokens == 0
+            or metadata.prefill_swa_indices is None
+            or metadata.prefill_swa_lens is None
+        ):
+            return None, None
+        # Paged-coordinate rows, so every layer's prefill shares one build.
+        return build_ragged_indices_from_dense(
+            metadata.prefill_swa_indices.reshape(metadata.num_prefill_tokens, -1),
+            metadata.prefill_swa_lens,
         )
 
 
@@ -759,14 +789,72 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
         self._plain_fp8_kv = self.kv_cache_torch_dtype == torch.float8_e4m3fn
         if self._plain_fp8_kv:
             _register_plain_fp8_kv_scales(self, self._use_aiter_sparse_mla)
-        if self.indexer is not None and _indexer_shardq_enabled(vllm_config):
+        self._indexer_shardq = _indexer_shardq_enabled(vllm_config)
+        if self.indexer is not None and self._indexer_shardq:
             # The indexer scores this rank's ShardQ tokens, then gathers the
-            # top-k back into token order: attention stays head-sharded.
+            # top-k back into token order unless the attention takes ShardQ.
             k_cache = self.indexer.k_cache
             k_cache.use_shardq = k_cache.gather_shardq_topk = True
+        self.shardq_capable = self._shardq_capable(vllm_config)
+        # The model decides per domain of shared caches (_finalize_shardq).
+        self.use_shardq = False
+        self._shardq_sinks: torch.Tensor | None = None
         if self.compressor is None and self.indexer is None:
             # Dense layers have nothing to overlap; keep the base serial path.
             self.aux_stream_list = None
+
+    def _shardq_capable(self, vllm_config: VllmConfig) -> bool:
+        # Layers at and after the last KV source run on the bounded-replay
+        # batch, and the candidate source and its consumers keep batch-order
+        # rows, as on NVIDIA. At or above AITER's head tile ShardQ only adds
+        # the exchange.
+        replay_cut = max(
+            self.kv_source_layers,
+            default=vllm_config.model_config.hf_config.num_hidden_layers,
+        )
+        return (
+            self._indexer_shardq
+            and _ON_GFX950
+            and self.n_local_heads < AITER_SPARSE_MLA_HEAD_TILE
+            and (self.kv_cache_dtype == "fp8_ds_mla" or self._use_aiter_sparse_mla)
+            and not self._plain_fp8_kv
+            and vllm_config.attention_config.hisparse_config is None
+            and self.layer_id < replay_cut
+            and not 0 <= self.candidate_source_layer <= self.layer_id
+            and not self.accepts_unnormed_unroped_query
+        )
+
+    def shardq_domain(self) -> list[str]:
+        """Shared caches whose top-k layout this layer's decision must agree
+        with: the compressed cache, and its index source's K cache."""
+        domain: list[str] = []
+        if self.compressed_cache_prefix is not None:
+            domain.append(self.compressed_cache_prefix)
+        if self._index_source_prefix is not None:
+            source = self._static_forward_context[self._index_source_prefix]
+            if (indexer := getattr(source, "indexer", None)) is not None:
+                domain.append(indexer.k_cache.prefix)
+        return domain
+
+    def set_shardq_enabled(self, enabled: bool) -> None:
+        self.use_shardq = enabled
+        self.swa_cache_layer.use_shardq = enabled
+        if self.indexer is not None and self._indexer_shardq:
+            self.indexer.k_cache.gather_shardq_topk = not enabled
+
+    def process_weights_after_loading(self) -> None:
+        if self.use_shardq:
+            self._shardq_sinks = gather_full_sinks_(
+                self.attn_sink[: self.n_local_heads].detach(), self._shardq_sinks
+            )
+
+    def _attn_sink(self, q: torch.Tensor) -> torch.Tensor:
+        """The sinks for the heads of `q`. ROCm does not pad heads, so a
+        ShardQ query with every rank's heads needs the gathered sinks."""
+        if q.shape[1] <= self.n_local_heads:
+            return self.attn_sink[: q.shape[1]]
+        assert self._shardq_sinks is not None
+        return self._shardq_sinks
 
     @classmethod
     def get_padded_num_q_heads(cls, num_heads: int) -> int:
@@ -1214,6 +1302,19 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
         self_kv_cache = None if swa_only else self._compressed_kv_cache()
         swa_kv_cache = self.swa_cache_layer.kv_cache
 
+        if self.use_shardq and swa_metadata.shardq is not None:
+            self._forward_shardq(
+                q,
+                positions,
+                output,
+                cast(DSV41ShardQExchange, swa_metadata.shardq),
+                swa_metadata,
+                rocm_metadata,
+                self_kv_cache,
+                swa_kv_cache,
+            )
+            return
+
         num_decodes = swa_metadata.num_decodes
         num_prefills = swa_metadata.num_prefills
         num_decode_tokens = swa_metadata.num_decode_tokens
@@ -1279,6 +1380,98 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
             output[rotated:end, : self.n_local_heads, :],
             positions[rotated:end],
             self.rotary_emb.cos_sin_cache,
+            self.rope_head_dim,
+        )
+
+    def _forward_shardq(
+        self,
+        q: torch.Tensor,
+        positions: torch.Tensor,
+        output: torch.Tensor | QuantizedActivation,
+        shardq: DSV41ShardQExchange,
+        swa_metadata: DeepseekV41ROCMAiterSparseSWAMetadata,
+        rocm_metadata: DeepseekV4FlashMLAMetadata | None,
+        kv_cache: torch.Tensor | None,
+        swa_kv_cache: torch.Tensor,
+    ) -> None:
+        """Decode head-sharded in place, prefill token-sharded per TP rank.
+
+        The sharded prefill writes unrotated bf16 rows; they are inverse-RoPE'd
+        (and quantized for an MXFP8 output) after the exchange, in batch order.
+        """
+        num_decode_tokens = shardq.num_decode_tokens
+        assert swa_metadata.num_decode_tokens == num_decode_tokens
+        sharded_swa = cast(DeepseekV41ROCMAiterSparseSWAMetadata, shardq.attn_metadata)
+        sharded_rocm = None
+        if rocm_metadata is not None:
+            assert rocm_metadata.shardq is not None
+            sharded_rocm = cast(
+                DeepseekV4FlashMLAMetadata,
+                cast(DSV41ShardQExchange, rocm_metadata.shardq).attn_metadata,
+            )
+        cos_sin_cache = self.rotary_emb.cos_sin_cache
+
+        if num_decode_tokens > 0:
+            rotated = self._forward_decode(
+                q=q[:num_decode_tokens],
+                positions=positions[:num_decode_tokens],
+                kv_cache=kv_cache,
+                swa_metadata=swa_metadata,
+                attn_metadata=rocm_metadata,
+                swa_only=self.compress_ratio == 0,
+                output=(
+                    output[:num_decode_tokens]
+                    if isinstance(output, torch.Tensor)
+                    else None
+                ),
+                output_mxfp8=(
+                    None
+                    if isinstance(output, torch.Tensor)
+                    else (
+                        output.data[:num_decode_tokens],
+                        output.scale[:num_decode_tokens],
+                    )
+                ),
+            )
+            if isinstance(output, torch.Tensor):
+                rocm_inverse_rope_rows_(
+                    output[rotated:num_decode_tokens, : self.n_local_heads, :],
+                    positions[rotated:num_decode_tokens],
+                    cos_sin_cache,
+                    self.rope_head_dim,
+                )
+
+        _, q_local = shard_q(q, cast(ShardQMetadata, shardq))
+        out_local = torch.empty(
+            q_local.shape, dtype=torch.bfloat16, device=q_local.device
+        )
+        self._forward_prefill(
+            q=q_local,
+            positions=None,
+            compressed_k_cache=kv_cache,
+            swa_k_cache=swa_kv_cache,
+            output=out_local,
+            attn_metadata=sharded_rocm,
+            swa_metadata=sharded_swa,
+        )
+        restored = unshard_out(out_local, cast(ShardQMetadata, shardq), None)
+        num_tokens = restored.shape[0]
+        prefill_positions = positions[num_decode_tokens:num_tokens]
+        if isinstance(output, QuantizedActivation):
+            rocm_inverse_rope_mxfp8_rows(
+                restored[num_decode_tokens:],
+                prefill_positions,
+                cos_sin_cache,
+                self.rope_head_dim,
+                output.data[num_decode_tokens:num_tokens],
+                output.scale[num_decode_tokens:num_tokens],
+            )
+            return
+        copy_shardq_out(output, restored, num_decode_tokens, self.n_local_heads)
+        rocm_inverse_rope_rows_(
+            output[num_decode_tokens:num_tokens, : self.n_local_heads, :],
+            prefill_positions,
+            cos_sin_cache,
             self.rope_head_dim,
         )
 
@@ -1418,7 +1611,7 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
     def _forward_prefill(
         self,
         q: torch.Tensor,
-        positions: torch.Tensor,
+        positions: torch.Tensor | None,
         compressed_k_cache: torch.Tensor | None,
         swa_k_cache: torch.Tensor,
         output: torch.Tensor | None,
@@ -1448,7 +1641,6 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
 
         num_prefill_tokens = swa_metadata.num_prefill_tokens
         num_decodes = swa_metadata.num_decodes
-        num_decode_tokens = swa_metadata.num_decode_tokens
 
         seq_lens = swa_metadata.prefill_seq_lens
         gather_lens = swa_metadata.prefill_gather_lens
@@ -1467,7 +1659,7 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
         # Local indices filled by the index source; SWA-only layers pass
         # top_k=0 and never read them.
         assert self.topk_indices_buffer is not None
-        topk_indices = self.topk_indices_buffer[num_decode_tokens:]
+        topk_indices = self.topk_indices_buffer[_topk_start(swa_metadata) :]
         topk_indices = topk_indices[:num_prefill_tokens]
         if not swa_only:
             top_k = topk_indices.shape[-1]
@@ -1553,10 +1745,11 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
                 head_dim=self.head_dim,
                 nope_head_dim=self.nope_head_dim,
                 rope_head_dim=self.rope_head_dim,
-                attn_sink=self.attn_sink,
+                attn_sink=self._attn_sink(q),
                 output=output[query_start:query_end],
             )
         if mxfp8_out is not None:
+            assert positions is not None
             rocm_inverse_rope_mxfp8_rows(
                 output,
                 positions[:num_prefill_tokens],
@@ -1610,10 +1803,9 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
 
         num_decode_tokens = swa_metadata.num_decode_tokens
         num_prefill_tokens = swa_metadata.num_prefill_tokens
+        topk_start = _topk_start(swa_metadata)
         built = build_prefill_topk_ragged_indices(
-            self.topk_indices_buffer[
-                num_decode_tokens : num_decode_tokens + num_prefill_tokens
-            ],
+            self.topk_indices_buffer[topk_start : topk_start + num_prefill_tokens],
             swa_metadata.token_to_req_indices,
             swa_metadata.query_start_loc,
             swa_metadata.seq_lens,
@@ -1632,7 +1824,7 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
     def _forward_prefill_aiter(
         self,
         q: torch.Tensor,
-        positions: torch.Tensor,
+        positions: torch.Tensor | None,
         compressed_k_cache: torch.Tensor | None,
         swa_k_cache: torch.Tensor,
         output: torch.Tensor | None,
@@ -1667,7 +1859,7 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
             compressed_k_cache,
             topk_indices,
             topk_indptr,
-            positions=positions[:num_prefill_tokens],
+            positions=None if positions is None else positions[:num_prefill_tokens],
             output_mxfp8=(
                 None
                 if mxfp8_out is None
@@ -1719,7 +1911,7 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
             self.scale,
             swa_indptr,
             swa_indices,
-            attn_sink=self.attn_sink[: q.shape[1]],
+            attn_sink=self._attn_sink(q),
             extra_kv_buffer=compressed_k_cache,
             extra_kv_indptr=topk_indptr,
             extra_kv_indices=topk_indices,
