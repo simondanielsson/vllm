@@ -152,9 +152,12 @@ class AttentionConfig:
     KV cache, without PCP or HiSparse. Under DCP (on FlashInfer and SM100, with
     the DCP group equal to the TP group), each rank attends a gathered copy of
     its tokens' context instead of the DCP-local cache. A mixed step's decode
-    tokens stay sharded by head (on the DCP path under DCP). On ROCm, models
-    that opt in (HY4, DeepSeek-V3.2 and GLM-5, Kimi-K3 DSA, Mistral Large 4)
-    shard on `ROCM_AITER_MLA_SPARSE` with an `fp8_ds_mla` KV cache or
+    tokens stay sharded by head (on the DCP path under DCP). Model-specific
+    planners can apply higher floors; DeepSeek-V4.1 additionally requires DCP=1
+    and 3072 prefill tokens per step with 2048 per request, or a long-context
+    tail of 1024 tokens at 32K+ context. On ROCm, models that opt in (HY4,
+    DeepSeek-V3.2 and GLM-5, Kimi-K3 DSA, Mistral Large 4) shard on
+    `ROCM_AITER_MLA_SPARSE` with an `fp8_ds_mla` KV cache or
     `VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA=1` (both gfx950 only), and only
     with fewer than 16 local heads (e.g. HY4 at TP8). DeepSeek-V4.1 on
     ROCm shards only its indexer prefill this way and all-gathers the top-k
